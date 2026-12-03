@@ -8,7 +8,7 @@ started the incident has exited.
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
@@ -29,6 +29,14 @@ from src.audit import (
     InMemoryAuditStore,
 )
 from src.config import get_database_url
+from src.errors import (
+    AUDIT_UNAVAILABLE,
+    INCIDENT_NOT_AWAITING_APPROVAL,
+    INCIDENT_NOT_FOUND,
+    ApiError,
+    error_responses,
+    install_error_handlers,
+)
 from src.graph import build_graph
 
 
@@ -139,6 +147,7 @@ def create_app(
 
     app = FastAPI(title="On-Call Sentinel", version="0.1.0", lifespan=lifespan)
     app.state.identity = identity if identity is not None else identity_from_env()
+    install_error_handlers(app)
 
     if checkpointer is not None:
         app.state.audit = injected_audit
@@ -148,7 +157,7 @@ def create_app(
     async def healthz() -> dict:
         return {"status": "ok"}
 
-    @app.post("/webhooks/alert", status_code=202)
+    @app.post("/webhooks/alert", status_code=202, responses=error_responses(401, 403, 422, 503))
     async def receive_alert(
         request: AlertRequest,
         principal: Principal = Depends(require_role(ALERTS)),
@@ -166,9 +175,8 @@ def create_app(
                 AuditEvent(INCIDENT_OPENED, request.incident_id, principal.actor_id)
             )
         except AuditError:
-            raise HTTPException(
-                status_code=503,
-                detail="Audit store unavailable; the incident was not opened.",
+            raise ApiError(
+                503, AUDIT_UNAVAILABLE, "Audit store unavailable; the incident was not opened."
             ) from None
 
         await _drain(
@@ -186,7 +194,11 @@ def create_app(
         snapshot = await graph.aget_state(config)
         return {"thread_id": request.incident_id, **_summarize(snapshot)}
 
-    @app.post("/webhooks/approve", status_code=202)
+    @app.post(
+        "/webhooks/approve",
+        status_code=202,
+        responses=error_responses(401, 403, 404, 409, 422, 503),
+    )
     async def receive_approval(
         request: ApprovalRequest,
         principal: Principal = Depends(require_role(APPROVER)),
@@ -196,14 +208,14 @@ def create_app(
 
         snapshot = await graph.aget_state(config)
         if not snapshot.values:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Unknown incident thread: {request.thread_id}",
+            raise ApiError(
+                404, INCIDENT_NOT_FOUND, f"Unknown incident thread: {request.thread_id}"
             )
         if not snapshot.next:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Incident {request.thread_id} is not awaiting approval.",
+            raise ApiError(
+                409,
+                INCIDENT_NOT_AWAITING_APPROVAL,
+                f"Incident {request.thread_id} is not awaiting approval.",
             )
 
         # The approver is the authenticated principal, never a request field.
@@ -213,9 +225,8 @@ def create_app(
         except AuditError:
             # The decision is written before anything executes, so nothing ran and the
             # incident is still awaiting approval: the same decision can be retried.
-            raise HTTPException(
-                status_code=503,
-                detail="Audit store unavailable; the decision was not applied.",
+            raise ApiError(
+                503, AUDIT_UNAVAILABLE, "Audit store unavailable; the decision was not applied."
             ) from None
         resumed = await graph.aget_state(config)
         return {"thread_id": request.thread_id, **_summarize(resumed)}

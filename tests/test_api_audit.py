@@ -175,7 +175,10 @@ async def test_if_the_audit_write_fails_nothing_executes_and_the_decision_can_be
 
         failed = await _decide(client, "inc-f1", "yes")
         assert failed.status_code == 503
-        assert failed.json() == {"detail": "Audit store unavailable; the decision was not applied."}
+        assert failed.json() == {
+            "detail": "Audit store unavailable; the decision was not applied.",
+            "code": "audit_unavailable",
+        }
         mock_execute.assert_not_called()
 
         still_open = await _alert(client, "inc-f1")

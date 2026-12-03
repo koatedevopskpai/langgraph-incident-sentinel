@@ -119,6 +119,22 @@ export SENTINEL_IDENTITIES='[{"actor_id":"alice.oncall","roles":["approver"],"to
 
 The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
 
+#### Error responses
+
+Every error body is `{"detail": ..., "code": ...}`. `detail` is human-readable and may be reworded, so do not parse it; `code` is a stable identifier to branch on (new codes may be added, existing ones are never repurposed):
+
+| `code` | Status | Meaning | Retry? |
+| --- | --- | --- | --- |
+| `invalid_credentials` | 401 | Credential missing, malformed or unknown (also sends `WWW-Authenticate: Bearer`) | No, fix the credential |
+| `forbidden` | 403 | Valid credential, wrong role for this endpoint | No |
+| `auth_not_configured` | 503 | The service has no identities configured | After an operator configures it |
+| `audit_unavailable` | 503 | The audit table could not be written; nothing was changed | Yes, the same request is safe to retry |
+| `incident_not_found` | 404 | No incident with that id | No |
+| `incident_not_awaiting_approval` | 409 | The incident is not paused for a decision (for example already decided) | No |
+| `validation_error` | 422 | The body failed validation; `detail` is a list of field errors | No, fix the request |
+
+The two `503`s are deliberately different: `auth_not_configured` is a deployment problem, while `audit_unavailable` is transient. The OpenAPI schema (`/docs` in development) documents these responses on both webhooks.
+
 #### Audit table
 
 The record of who did what is the PostgreSQL table `audit_events` (created on startup in the same database as the checkpoints; `src/audit.py`):
@@ -188,6 +204,7 @@ langgraph-incident-sentinel/
 │   ├── state.py                # TypedDict state schema & head+tail bounded reducer
 │   ├── audit.py                # Append-only audit_events table: write-ahead, fail-closed stores
 │   ├── auth.py                 # Bearer-token identities, roles (alerts/approver), fail-closed deps
+│   ├── errors.py               # Stable machine-readable error codes and the error response model
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
 │   ├── tools.py                # Async mock K8s, Git, and metrics observability tools
 │   ├── nodes.py                # Async planner, workers, structured synthesizer, HITL node
@@ -203,6 +220,7 @@ langgraph-incident-sentinel/
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes
     ├── test_auth.py            # Identity loading, bearer parsing, config validation
     ├── test_api_auth.py        # Webhook 401/403/503, role separation, approver recording
+    ├── test_error_codes.py     # Every error response carries a stable code; OpenAPI documents them
     ├── test_audit.py           # Audit event validation, in-memory and log stores
     ├── test_api_audit.py       # Write-ahead, fail-closed and retry behaviour through the webhooks
     ├── test_audit_postgres.py  # Real-PostgreSQL table tests (need SENTINEL_TEST_DATABASE_URL)

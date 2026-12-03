@@ -29,7 +29,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import Header, HTTPException, Request
+from fastapi import Header, Request
+
+from src.errors import AUTH_NOT_CONFIGURED, FORBIDDEN, INVALID_CREDENTIALS, ApiError
 
 ALERTS = "alerts"
 APPROVER = "approver"
@@ -171,10 +173,11 @@ def identity_from_env(environ: Mapping[str, str] | None = None) -> IdentityProvi
     return IdentityProvider.from_entries(parsed)
 
 
-def _unauthorised() -> HTTPException:
-    return HTTPException(
-        status_code=401,
-        detail="Invalid or missing credentials.",
+def _unauthorised() -> ApiError:
+    return ApiError(
+        401,
+        INVALID_CREDENTIALS,
+        "Invalid or missing credentials.",
         headers={"WWW-Authenticate": "Bearer"},
     )
 
@@ -188,7 +191,7 @@ def require_role(role: str):
     ) -> Principal:
         provider: IdentityProvider = request.app.state.identity
         if not provider.configured:
-            raise HTTPException(status_code=503, detail="Authentication is not configured.")
+            raise ApiError(503, AUTH_NOT_CONFIGURED, "Authentication is not configured.")
 
         token = parse_bearer(authorization)
         principal = provider.resolve(token) if token is not None else None
@@ -207,7 +210,7 @@ def require_role(role: str):
                 role,
                 request.url.path,
             )
-            raise HTTPException(status_code=403, detail="Not permitted for this credential.")
+            raise ApiError(403, FORBIDDEN, "Not permitted for this credential.")
 
         return principal
 

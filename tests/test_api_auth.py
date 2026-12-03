@@ -111,7 +111,10 @@ async def test_missing_or_invalid_credentials_get_401_with_a_generic_body(path, 
 
     assert response.status_code == 401
     assert response.headers["www-authenticate"] == "Bearer"
-    assert response.json() == {"detail": "Invalid or missing credentials."}
+    assert response.json() == {
+        "detail": "Invalid or missing credentials.",
+        "code": "invalid_credentials",
+    }
 
 
 @pytest.mark.asyncio
