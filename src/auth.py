@@ -1,13 +1,30 @@
-"""Bearer-token authentication and role authorisation for the webhooks.
+"""Bearer-token authentication and permission-based authorisation for the webhooks.
 
-Two roles, deliberately separate:
+Endpoints require a *permission*, never a role name. A role is a named bundle of
+permissions, and ``ROLE_PERMISSIONS`` below is the single place that defines them:
 
-* ``alerts``   - may open an incident (``POST /webhooks/alert``): a monitoring source.
-* ``approver`` - may decide on a paused incident (``POST /webhooks/approve``): a human.
+=============  ==================  ====================================================
+role           permission          what it allows
+=============  ==================  ====================================================
+``alerts``     ``incident:open``   ``POST /webhooks/alert``: a monitoring source
+``approver``   ``incident:decide``  ``POST /webhooks/approve``: a human on call
+=============  ==================  ====================================================
 
 An alert source can therefore never approve its own proposal, and an approver cannot
 inject alerts. The caller's identity comes only from the verified credential; nothing
 in a request body is trusted as identity.
+
+Separation of duties is enforced in code. ``CONFLICTING_PERMISSIONS`` lists permissions
+that no single identity (or role) may hold together; today, ``incident:open`` with
+``incident:decide``. A violating configuration stops the service at startup. The same
+rule is applied per incident at the action boundary (``src/duties.py``): the actor who
+opened an incident cannot decide it.
+
+Adding a role later (for example a read-only ``viewer`` or an ``auditor``) is a new
+entry in ``ROLE_PERMISSIONS`` plus, if it guards a new action, a new permission and an
+endpoint that requires it. Existing endpoints and the identity configuration format
+(``roles: [...]``) do not change. Unknown roles are rejected at startup, and a principal
+holding a role that is not in the table is granted nothing.
 
 Tokens are random secrets issued out of band (``scripts/generate_token.py``). The server
 is configured with only their SHA-256 digests, so a leaked configuration cannot be
@@ -27,15 +44,60 @@ import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any
 
 from fastapi import Header, Request
 
 from src.errors import AUTH_NOT_CONFIGURED, FORBIDDEN, INVALID_CREDENTIALS, ApiError
 
+# Permissions: what an endpoint checks. Named ``<resource>:<action>``.
+OPEN_INCIDENT = "incident:open"
+DECIDE_INCIDENT = "incident:decide"
+PERMISSIONS = frozenset({OPEN_INCIDENT, DECIDE_INCIDENT})
+
+# Roles: what an identity is configured with. Bundles of permissions.
 ALERTS = "alerts"
 APPROVER = "approver"
-ROLES = frozenset({ALERTS, APPROVER})
+
+# The single source of truth for what each role may do. Read-only at runtime.
+ROLE_PERMISSIONS: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        ALERTS: frozenset({OPEN_INCIDENT}),
+        APPROVER: frozenset({DECIDE_INCIDENT}),
+    }
+)
+ROLES = frozenset(ROLE_PERMISSIONS)
+
+# Separation of duties: no single identity, and no single role, may hold every permission
+# in one of these groups. Whoever can *open* an incident must not be able to *decide* it.
+# (The same rule is enforced per incident at the action boundary: see ``src/duties.py``.)
+CONFLICTING_PERMISSIONS: tuple[frozenset[str], ...] = (
+    frozenset({OPEN_INCIDENT, DECIDE_INCIDENT}),
+)
+
+
+def _conflict(permissions: frozenset[str]) -> frozenset[str] | None:
+    for group in CONFLICTING_PERMISSIONS:
+        if group <= permissions:
+            return group
+    return None
+
+
+def validate_role_table(table: Mapping[str, frozenset[str]]) -> None:
+    """Refuse a malformed role table. A typo or a conflicting bundle stops the service at
+    import instead of silently granting or denying access."""
+    for role, granted in table.items():
+        if not granted <= PERMISSIONS:
+            raise RuntimeError(f"role {role!r} grants an unknown permission")
+        if _conflict(granted) is not None:
+            raise RuntimeError(
+                f"role {role!r} bundles permissions that must stay separate "
+                "(separation of duties)"
+            )
+
+
+validate_role_table(ROLE_PERMISSIONS)
 
 IDENTITIES_ENV = "SENTINEL_IDENTITIES"
 MAX_IDENTITIES = 50
@@ -59,6 +121,17 @@ class Principal:
 
     def has_role(self, role: str) -> bool:
         return role in self.roles
+
+    @property
+    def permissions(self) -> frozenset[str]:
+        """Union of the permissions of every role held. An unknown role grants nothing."""
+        granted: frozenset[str] = frozenset()
+        for role in self.roles:
+            granted |= ROLE_PERMISSIONS.get(role, frozenset())
+        return granted
+
+    def has_permission(self, permission: str) -> bool:
+        return permission in self.permissions
 
 
 @dataclass(frozen=True)
@@ -129,6 +202,15 @@ class IdentityProvider:
                     f"allowed: {sorted(ROLES)}"
                 )
 
+            held: frozenset[str] = frozenset()
+            for role in roles:
+                held |= ROLE_PERMISSIONS.get(role, frozenset())
+            if _conflict(held) is not None:
+                raise IdentityConfigError(
+                    f"{where}: roles {sorted(map(str, roles))} combine permissions that "
+                    "must stay separate (separation of duties); use separate identities"
+                )
+
             digest = raw["token_sha256"]
             if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
                 raise IdentityConfigError(
@@ -182,8 +264,14 @@ def _unauthorised() -> ApiError:
     )
 
 
-def require_role(role: str):
-    """FastAPI dependency: authenticate the caller and require ``role``."""
+def require_permission(permission: str):
+    """FastAPI dependency: authenticate the caller and require ``permission``.
+
+    An unknown permission name raises immediately, when the route is declared, so a
+    typo cannot become an endpoint that silently denies everyone or allows anyone.
+    """
+    if permission not in PERMISSIONS:
+        raise ValueError(f"unknown permission {permission!r}; known: {sorted(PERMISSIONS)}")
 
     async def dependency(
         request: Request,
@@ -203,11 +291,12 @@ def require_role(role: str):
             )
             raise _unauthorised()
 
-        if not principal.has_role(role):
+        if not principal.has_permission(permission):
+            # The permission is logged for operators but never disclosed to the caller.
             audit_log.warning(
-                "auth_failed reason=forbidden actor=%s required_role=%s path=%s",
+                "auth_failed reason=forbidden actor=%s required_permission=%s path=%s",
                 principal.actor_id,
-                role,
+                permission,
                 request.url.path,
             )
             raise ApiError(403, FORBIDDEN, "Not permitted for this credential.")

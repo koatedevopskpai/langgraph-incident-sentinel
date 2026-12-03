@@ -103,10 +103,14 @@ Both endpoints return `status: "paused"` plus the pending `interrupt` payload, o
 
 Both webhooks require `Authorization: Bearer <token>` and a role:
 
-| Role | May call | Intended for |
-| --- | --- | --- |
-| `alerts` | `POST /webhooks/alert` | a monitoring source such as PagerDuty |
-| `approver` | `POST /webhooks/approve` | a human on call |
+| Role | Permission | May call | Intended for |
+| --- | --- | --- | --- |
+| `alerts` | `incident:open` | `POST /webhooks/alert` | a monitoring source such as PagerDuty |
+| `approver` | `incident:decide` | `POST /webhooks/approve` | a human on call |
+
+Endpoints require a **permission**, never a role name; a role is a named bundle of permissions, defined in one table (`ROLE_PERMISSIONS` in `src/auth.py`). Identities are still configured with `roles: [...]`, and an identity holding several roles gets the union of their permissions. A role missing from the table grants nothing, and an unknown role in the configuration stops the service at startup.
+
+To add a role (for example a read-only `viewer` or an `auditor` who can read the audit table but not decide): add the permission to `PERMISSIONS`, grant it in `ROLE_PERMISSIONS`, and have the new endpoint require it with `require_permission(...)`. Existing endpoints and the configuration format do not change. Declaring a route with a permission that does not exist raises immediately, so a typo cannot silently allow or deny everyone.
 
 The roles are separate on purpose: an alert source cannot approve its own proposal, and an approver cannot raise alerts. Missing or invalid credentials get a generic `401`, the wrong role gets `403`, and with no identities configured the webhooks answer `503` (fail closed). `/healthz` stays open.
 
@@ -119,6 +123,17 @@ export SENTINEL_IDENTITIES='[{"actor_id":"alice.oncall","roles":["approver"],"to
 
 The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
 
+#### Separation of duties
+
+Whoever can open an incident must not be able to decide it. This is enforced in code at two layers, so a mistake in one does not remove the control:
+
+1. **Configuration.** `CONFLICTING_PERMISSIONS` in `src/auth.py` lists permissions that no single identity or role may hold together (today `incident:open` with `incident:decide`). An identity configured with both roles, or a role that bundles both permissions, **stops the service at startup** with an error naming the identity (never a token). Use separate identities, one per duty. `scripts/generate_token.py` applies the same check.
+2. **The incident.** The actor who *opened* an incident cannot *decide* it, whatever permissions they hold. The webhook refuses first (`403`, code `separation_of_duties`) before the graph is touched, and the remediation node re-checks immediately before anything is recorded or executed, for any other caller. A refusal records nothing and runs nothing; the incident stays open and a different approver can still decide it.
+
+The incident-level rule compares the *recorded* opener with the approver, so it applies to incidents that have a recorded `requested_by` (the webhook and the CLI runner always set it). The CLI runner opens incidents as the simulated alert source `cli.simulated-alert`, because its alert text is hard-coded, and records the local OS user as the approver.
+
+Refused attempts are logged to `sentinel.audit` but not written to the audit table (the table's schema has no event type for them).
+
 #### Error responses
 
 Every error body is `{"detail": ..., "code": ...}`. `detail` is human-readable and may be reworded, so do not parse it; `code` is a stable identifier to branch on (new codes may be added, existing ones are never repurposed):
@@ -126,7 +141,8 @@ Every error body is `{"detail": ..., "code": ...}`. `detail` is human-readable a
 | `code` | Status | Meaning | Retry? |
 | --- | --- | --- | --- |
 | `invalid_credentials` | 401 | Credential missing, malformed or unknown (also sends `WWW-Authenticate: Bearer`) | No, fix the credential |
-| `forbidden` | 403 | Valid credential, wrong role for this endpoint | No |
+| `forbidden` | 403 | Valid credential, lacking the permission this endpoint requires | No |
+| `separation_of_duties` | 403 | The actor who opened the incident tried to decide it; the incident stays open | Only with a different approver |
 | `auth_not_configured` | 503 | The service has no identities configured | After an operator configures it |
 | `audit_unavailable` | 503 | The audit table could not be written; nothing was changed | Yes, the same request is safe to retry |
 | `incident_not_found` | 404 | No incident with that id | No |
@@ -203,7 +219,8 @@ langgraph-incident-sentinel/
 │   ├── config.py               # Lazy LLM factory & .env loading (import-safe, no credentials)
 │   ├── state.py                # TypedDict state schema & head+tail bounded reducer
 │   ├── audit.py                # Append-only audit_events table: write-ahead, fail-closed stores
-│   ├── auth.py                 # Bearer-token identities, roles (alerts/approver), fail-closed deps
+│   ├── auth.py                 # Bearer-token identities, role -> permission table, fail-closed deps
+│   ├── duties.py               # Incident-level separation of duties (opener cannot decide)
 │   ├── errors.py               # Stable machine-readable error codes and the error response model
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
 │   ├── tools.py                # Async mock K8s, Git, and metrics observability tools
@@ -220,6 +237,8 @@ langgraph-incident-sentinel/
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes
     ├── test_auth.py            # Identity loading, bearer parsing, config validation
     ├── test_api_auth.py        # Webhook 401/403/503, role separation, approver recording
+    ├── test_permissions.py     # Role -> permission table, union of roles, fail-closed, new-role flexibility
+    ├── test_separation_of_duties.py  # Config-time conflicts, opener-cannot-decide at API and node
     ├── test_error_codes.py     # Every error response carries a stable code; OpenAPI documents them
     ├── test_audit.py           # Audit event validation, in-memory and log stores
     ├── test_api_audit.py       # Write-ahead, fail-closed and retry behaviour through the webhooks

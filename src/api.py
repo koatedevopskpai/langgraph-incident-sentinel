@@ -13,13 +13,14 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from src.auth import (
-    ALERTS,
-    APPROVER,
+    DECIDE_INCIDENT,
+    OPEN_INCIDENT,
     IdentityProvider,
     Principal,
     identity_from_env,
-    require_role,
+    require_permission,
 )
+from src.auth import audit_log
 from src.audit import (
     INCIDENT_ID_PATTERN,
     INCIDENT_OPENED,
@@ -29,10 +30,12 @@ from src.audit import (
     InMemoryAuditStore,
 )
 from src.config import get_database_url
+from src.duties import SeparationOfDutiesError, ensure_distinct_actors
 from src.errors import (
     AUDIT_UNAVAILABLE,
     INCIDENT_NOT_AWAITING_APPROVAL,
     INCIDENT_NOT_FOUND,
+    SEPARATION_OF_DUTIES,
     ApiError,
     error_responses,
     install_error_handlers,
@@ -160,7 +163,7 @@ def create_app(
     @app.post("/webhooks/alert", status_code=202, responses=error_responses(401, 403, 422, 503))
     async def receive_alert(
         request: AlertRequest,
-        principal: Principal = Depends(require_role(ALERTS)),
+        principal: Principal = Depends(require_permission(OPEN_INCIDENT)),
     ) -> dict:
         graph = app.state.graph
         config = _thread_config(request.incident_id)
@@ -201,7 +204,7 @@ def create_app(
     )
     async def receive_approval(
         request: ApprovalRequest,
-        principal: Principal = Depends(require_role(APPROVER)),
+        principal: Principal = Depends(require_permission(DECIDE_INCIDENT)),
     ) -> dict:
         graph = app.state.graph
         config = _thread_config(request.thread_id)
@@ -217,6 +220,18 @@ def create_app(
                 INCIDENT_NOT_AWAITING_APPROVAL,
                 f"Incident {request.thread_id} is not awaiting approval.",
             )
+
+        # Separation of duties: refuse *before* resuming, so a refused request never touches
+        # the graph. (The node re-checks at the action boundary as a backstop.)
+        try:
+            ensure_distinct_actors(snapshot.values.get("requested_by"), principal.actor_id)
+        except SeparationOfDutiesError:
+            audit_log.warning(
+                "separation_of_duties actor=%s incident=%r", principal.actor_id, request.thread_id
+            )
+            raise ApiError(
+                403, SEPARATION_OF_DUTIES, "The actor who opened an incident cannot decide it."
+            ) from None
 
         # The approver is the authenticated principal, never a request field.
         resume = {"decision": request.decision, "approver": principal.actor_id}
