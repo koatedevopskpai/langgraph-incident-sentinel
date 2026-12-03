@@ -11,7 +11,10 @@ Every error response has the shape ``{"detail": ..., "code": ...}``:
 code                            status  meaning
 ==============================  ======  =================================================
 ``invalid_credentials``         401     credential missing, malformed or unknown
-``forbidden``                   403     valid credential, wrong role for this endpoint
+``forbidden``                   403     valid credential, lacking the permission this endpoint
+                                        requires
+``separation_of_duties``        403     the actor who opened an incident cannot decide it;
+                                        the incident stays open for a different approver
 ``auth_not_configured``         503     the service has no identities configured
 ``audit_unavailable``           503     the audit store could not be written; nothing was
                                         changed and the request can be retried
@@ -35,6 +38,7 @@ from pydantic import BaseModel, Field
 
 INVALID_CREDENTIALS = "invalid_credentials"
 FORBIDDEN = "forbidden"
+SEPARATION_OF_DUTIES = "separation_of_duties"
 AUTH_NOT_CONFIGURED = "auth_not_configured"
 AUDIT_UNAVAILABLE = "audit_unavailable"
 INCIDENT_NOT_FOUND = "incident_not_found"
@@ -87,7 +91,8 @@ def error_responses(*statuses: int) -> dict[int | str, dict[str, Any]]:
     """OpenAPI ``responses`` entries documenting ``ErrorResponse`` for the given statuses."""
     descriptions = {
         401: "Missing, malformed or unknown credential (invalid_credentials).",
-        403: "Valid credential without the required role (forbidden).",
+        403: "Valid credential without the required permission (forbidden), or the actor "
+        "who opened the incident tried to decide it (separation_of_duties).",
         404: "No incident with that id (incident_not_found).",
         409: "The incident is not awaiting approval (incident_not_awaiting_approval).",
         422: "The request body failed validation (validation_error).",

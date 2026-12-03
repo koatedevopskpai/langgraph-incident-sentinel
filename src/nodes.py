@@ -1,8 +1,11 @@
+import logging
+
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
 from src.audit import DECISION_RECORDED, AuditEvent, AuditStore, LogAuditStore
 from src.config import get_llm
+from src.duties import SeparationOfDutiesError, ensure_distinct_actors
 from src.guardrails import validate_command_safety
 from src.state import IncidentState, InvestigationTask
 from src.tools import (
@@ -11,6 +14,8 @@ from src.tools import (
     fetch_metrics,
     fetch_recent_commits,
 )
+
+duties_log = logging.getLogger("sentinel.audit")
 
 
 class DiagnosisOutput(BaseModel):
@@ -101,7 +106,30 @@ def make_remediation_node(audit: AuditStore):
             "instructions": "Approve ('yes'), reject ('no'), or provide an override CLI command.",
         }
 
-        decision, approver = _read_decision(interrupt(approval_payload))
+        # Separation of duties at the action boundary: before anything is recorded or
+        # executed, the actor who opened this incident may not decide it. The webhook
+        # already refuses this before resuming; this is the backstop for any other
+        # caller. It re-asks (a further interrupt) rather than raising, because after an
+        # exception LangGraph would replay the refused resume value on every retry and the
+        # incident could never be decided. Each refusal consumes one resume value, in
+        # order, so a different approver's decision reaches the next interrupt.
+        payload = approval_payload
+        while True:
+            decision, approver = _read_decision(interrupt(payload))
+            try:
+                ensure_distinct_actors(state.get("requested_by"), approver)
+                break
+            except SeparationOfDutiesError:
+                duties_log.warning(
+                    "separation_of_duties actor=%s incident=%r refused at the action boundary",
+                    approver,
+                    state.get("incident_id"),
+                )
+                payload = {
+                    **approval_payload,
+                    "refused": "separation_of_duties",
+                    "refused_actor": approver,
+                }
         lowered = decision.lower()
 
         async def record(outcome: str, command: str | None) -> None:

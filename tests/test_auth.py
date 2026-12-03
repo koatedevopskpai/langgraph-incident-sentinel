@@ -107,11 +107,10 @@ def test_duplicate_tokens_are_rejected():
         IdentityProvider.from_entries([_entry(), _entry(actor_id="bob")])
 
 
-def test_alerts_and_approver_roles_can_be_combined_only_when_explicit():
-    provider = IdentityProvider.from_entries([_entry(roles=[ALERTS, APPROVER])])
-    principal = provider.resolve(TOKEN)
-    assert principal is not None
-    assert principal.has_role(ALERTS) and principal.has_role(APPROVER)
+def test_alerts_and_approver_roles_can_no_longer_be_combined():
+    """Separation of duties: opening and deciding must be held by different identities."""
+    with pytest.raises(IdentityConfigError, match="separation of duties"):
+        IdentityProvider.from_entries([_entry(roles=[ALERTS, APPROVER])])
 
 
 def test_identity_from_env_is_empty_and_unconfigured_when_unset():
