@@ -1,3 +1,5 @@
+import logging
+
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
@@ -10,6 +12,9 @@ from src.tools import (
     fetch_metrics,
     fetch_recent_commits,
 )
+
+
+audit_log = logging.getLogger("sentinel.audit")
 
 
 class DiagnosisOutput(BaseModel):
@@ -92,21 +97,67 @@ async def human_approval_and_remediate_node(state: IncidentState) -> dict:
         "instructions": "Approve ('yes'), reject ('no'), or provide an override CLI command.",
     }
 
-    human_response = interrupt(approval_payload)
+    decision, approver = _read_decision(interrupt(approval_payload))
+    lowered = decision.lower()
 
-    if isinstance(human_response, str) and human_response.lower() == "no":
-        return {"remediation_result": "ABORTED: Operator rejected remediation."}
+    if lowered == "no":
+        _audit(state, approver, "rejected", "")
+        return {
+            "remediation_result": "ABORTED: Operator rejected remediation.",
+            "approved_by": approver,
+            "approval_outcome": "rejected",
+        }
 
-    command_to_run = (
-        state["proposed_command"]
-        if str(human_response).lower() == "yes"
-        else str(human_response).strip()
-    )
+    if lowered == "yes":
+        command_to_run, outcome = state["proposed_command"], "approved"
+    else:
+        command_to_run, outcome = decision, "overridden"
 
     # Re-validate even human overrides against security guardrails
     is_safe, reason = validate_command_safety(command_to_run)
     if not is_safe:
-        return {"remediation_result": f"BLOCKED BY GUARDRAIL: {reason}"}
+        _audit(state, approver, "blocked", command_to_run)
+        return {
+            "remediation_result": f"BLOCKED BY GUARDRAIL: {reason}",
+            "approved_by": approver,
+            "approval_outcome": "blocked",
+        }
 
+    _audit(state, approver, outcome, command_to_run)
     output = await execute_remediation_cli(command_to_run)
-    return {"remediation_result": output}
+    return {
+        "remediation_result": output,
+        "approved_by": approver,
+        "approval_outcome": outcome,
+    }
+
+
+UNRECORDED_APPROVER = "unrecorded"
+
+
+def _read_decision(response: object) -> tuple[str, str]:
+    """Split a resume value into (decision, approver).
+
+    Callers resume with ``{"decision": ..., "approver": ...}``. A bare string is still
+    accepted (for example a checkpoint paused before approvers were recorded) but the
+    approver is then honestly marked as unrecorded.
+    """
+    if isinstance(response, dict):
+        decision = str(response.get("decision", "")).strip()
+        approver = str(response.get("approver") or UNRECORDED_APPROVER)
+    else:
+        decision = str(response).strip()
+        approver = UNRECORDED_APPROVER
+    return decision, approver
+
+
+def _audit(state: IncidentState, approver: str, outcome: str, command: str) -> None:
+    # %r keeps client-influenced text (incident id, operator-typed command) on one
+    # line so it cannot forge log entries; the command is length-capped.
+    audit_log.info(
+        "remediation_decision incident=%r approver=%s outcome=%s command=%r",
+        state.get("incident_id"),
+        approver,
+        outcome,
+        command[:300],
+    )

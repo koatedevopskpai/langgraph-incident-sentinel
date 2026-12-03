@@ -88,16 +88,38 @@ uv run uvicorn src.api:app --reload --port 8000
 
 # 1. Simulate an incoming PagerDuty alert (runs until interrupt() and pauses)
 curl -X POST http://localhost:8000/webhooks/alert \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $ALERT_TOKEN" -H "Content-Type: application/json" \
   -d '{"incident_id": "inc-500", "alert_summary": "502 errors on checkout-api"}'
 
 # 2. Simulate an operator clicking 'Approve' in Slack (resumes from Postgres)
 curl -X POST http://localhost:8000/webhooks/approve \
-  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $APPROVER_TOKEN" -H "Content-Type: application/json" \
   -d '{"thread_id": "inc-500", "decision": "yes"}'
 ```
 
 Both endpoints return `status: "paused"` plus the pending `interrupt` payload, or `status: "completed"` once remediation finishes. Re-posting an alert for an existing `incident_id` is idempotent—it will not restart a paused investigation.
+
+#### Authentication and who approved
+
+Both webhooks require `Authorization: Bearer <token>` and a role:
+
+| Role | May call | Intended for |
+| --- | --- | --- |
+| `alerts` | `POST /webhooks/alert` | a monitoring source such as PagerDuty |
+| `approver` | `POST /webhooks/approve` | a human on call |
+
+The roles are separate on purpose: an alert source cannot approve its own proposal, and an approver cannot raise alerts. Missing or invalid credentials get a generic `401`, the wrong role gets `403`, and with no identities configured the webhooks answer `503` (fail closed). `/healthz` stays open.
+
+Issue a credential, then configure only its digest:
+
+```bash
+uv run python scripts/generate_token.py alice.oncall approver   # token shown once
+export SENTINEL_IDENTITIES='[{"actor_id":"alice.oncall","roles":["approver"],"token_sha256":"<digest>"}]'
+```
+
+The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body, and each decision is written to the `sentinel.audit` log. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
+
+Limits: tokens are static bearer secrets with no expiry or rotation, any approver can decide any incident, the audit log is an application log rather than a tamper-evident store, and the webhooks do not verify Slack or PagerDuty's own request signatures. Put the service behind TLS and treat a token like a password.
 
 > **Windows note:** psycopg's async driver cannot use Windows' default `ProactorEventLoop`. The CLI scripts select a `SelectorEventLoop` automatically, and `uvicorn --reload` does the same. Running `uvicorn src.api:app` **without** `--reload` on Windows will fail on the first checkpoint read—use `--reload` locally, or run the server on Linux/Docker.
 
@@ -137,6 +159,7 @@ langgraph-incident-sentinel/
 │   ├── __init__.py
 │   ├── config.py               # Lazy LLM factory & .env loading (import-safe, no credentials)
 │   ├── state.py                # TypedDict state schema & head+tail bounded reducer
+│   ├── auth.py                 # Bearer-token identities, roles (alerts/approver), fail-closed deps
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
 │   ├── tools.py                # Async mock K8s, Git, and metrics observability tools
 │   ├── nodes.py                # Async planner, workers, structured synthesizer, HITL node
@@ -150,5 +173,8 @@ langgraph-incident-sentinel/
     ├── __init__.py
     ├── test_graph_routing.py   # Offline async pytest suite for routing, reducers & guardrails
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes
+    ├── test_auth.py            # Identity loading, bearer parsing, config validation
+    ├── test_api_auth.py        # Webhook 401/403/503, role separation, approver recording
+    ├── auth_support.py         # Synthetic test-only tokens and identity provider
     └── test_api.py             # Async HTTP lifecycle tests for alert & approval webhooks
 ```
