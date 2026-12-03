@@ -1,8 +1,7 @@
-import logging
-
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from src.audit import DECISION_RECORDED, AuditEvent, AuditStore, LogAuditStore
 from src.config import get_llm
 from src.guardrails import validate_command_safety
 from src.state import IncidentState, InvestigationTask
@@ -12,9 +11,6 @@ from src.tools import (
     fetch_metrics,
     fetch_recent_commits,
 )
-
-
-audit_log = logging.getLogger("sentinel.audit")
 
 
 class DiagnosisOutput(BaseModel):
@@ -87,49 +83,74 @@ async def synthesizer_node(state: IncidentState) -> dict:
     }
 
 
-async def human_approval_and_remediate_node(state: IncidentState) -> dict:
-    """Pauses execution using native interrupt() until a human approves or overrides."""
-    approval_payload = {
-        "alert": state["alert_summary"],
-        "root_cause": state["hypothesis"],
-        "confidence": state["confidence_score"],
-        "proposed_command": state["proposed_command"],
-        "instructions": "Approve ('yes'), reject ('no'), or provide an override CLI command.",
-    }
+def make_remediation_node(audit: AuditStore):
+    """Build the approval-and-remediate node around an audit store.
 
-    decision, approver = _read_decision(interrupt(approval_payload))
-    lowered = decision.lower()
+    The decision is written to ``audit`` *before* anything is executed. If that write
+    raises ``AuditError`` the node stops with nothing run, the checkpoint stays paused at
+    this node, and the same decision can be retried.
+    """
 
-    if lowered == "no":
-        _audit(state, approver, "rejected", "")
-        return {
-            "remediation_result": "ABORTED: Operator rejected remediation.",
-            "approved_by": approver,
-            "approval_outcome": "rejected",
+    async def human_approval_and_remediate_node(state: IncidentState) -> dict:
+        """Pauses execution using native interrupt() until a human approves or overrides."""
+        approval_payload = {
+            "alert": state["alert_summary"],
+            "root_cause": state["hypothesis"],
+            "confidence": state["confidence_score"],
+            "proposed_command": state["proposed_command"],
+            "instructions": "Approve ('yes'), reject ('no'), or provide an override CLI command.",
         }
 
-    if lowered == "yes":
-        command_to_run, outcome = state["proposed_command"], "approved"
-    else:
-        command_to_run, outcome = decision, "overridden"
+        decision, approver = _read_decision(interrupt(approval_payload))
+        lowered = decision.lower()
 
-    # Re-validate even human overrides against security guardrails
-    is_safe, reason = validate_command_safety(command_to_run)
-    if not is_safe:
-        _audit(state, approver, "blocked", command_to_run)
+        async def record(outcome: str, command: str | None) -> None:
+            await audit.record(
+                AuditEvent(
+                    DECISION_RECORDED,
+                    state["incident_id"],
+                    approver,
+                    outcome=outcome,
+                    command=command,
+                )
+            )
+
+        if lowered == "no":
+            await record("rejected", None)
+            return {
+                "remediation_result": "ABORTED: Operator rejected remediation.",
+                "approved_by": approver,
+                "approval_outcome": "rejected",
+            }
+
+        if lowered == "yes":
+            command_to_run, outcome = state["proposed_command"], "approved"
+        else:
+            command_to_run, outcome = decision, "overridden"
+
+        # Re-validate even human overrides against security guardrails
+        is_safe, reason = validate_command_safety(command_to_run)
+        if not is_safe:
+            await record("blocked", command_to_run)
+            return {
+                "remediation_result": f"BLOCKED BY GUARDRAIL: {reason}",
+                "approved_by": approver,
+                "approval_outcome": "blocked",
+            }
+
+        await record(outcome, command_to_run)  # write-ahead: recorded before it runs
+        output = await execute_remediation_cli(command_to_run)
         return {
-            "remediation_result": f"BLOCKED BY GUARDRAIL: {reason}",
+            "remediation_result": output,
             "approved_by": approver,
-            "approval_outcome": "blocked",
+            "approval_outcome": outcome,
         }
 
-    _audit(state, approver, outcome, command_to_run)
-    output = await execute_remediation_cli(command_to_run)
-    return {
-        "remediation_result": output,
-        "approved_by": approver,
-        "approval_outcome": outcome,
-    }
+    return human_approval_and_remediate_node
+
+
+# Log-only default for callers that do not configure a database audit store.
+human_approval_and_remediate_node = make_remediation_node(LogAuditStore())
 
 
 UNRECORDED_APPROVER = "unrecorded"
@@ -149,15 +170,3 @@ def _read_decision(response: object) -> tuple[str, str]:
         decision = str(response).strip()
         approver = UNRECORDED_APPROVER
     return decision, approver
-
-
-def _audit(state: IncidentState, approver: str, outcome: str, command: str) -> None:
-    # %r keeps client-influenced text (incident id, operator-typed command) on one
-    # line so it cannot forge log entries; the command is length-capped.
-    audit_log.info(
-        "remediation_decision incident=%r approver=%s outcome=%s command=%r",
-        state.get("incident_id"),
-        approver,
-        outcome,
-        command[:300],
-    )

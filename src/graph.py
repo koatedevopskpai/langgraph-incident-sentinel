@@ -1,9 +1,10 @@
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send
 
+from src.audit import AuditStore, LogAuditStore
 from src.nodes import (
-    human_approval_and_remediate_node,
     investigator_worker,
+    make_remediation_node,
     planner_node,
     synthesizer_node,
 )
@@ -51,13 +52,15 @@ async def _investigate_dispatch(state: dict) -> dict:
     )
 
 
-def build_graph(checkpointer):
+def build_graph(checkpointer, audit: AuditStore | None = None):
+    """Compile the graph. ``audit`` defaults to a log-only store; pass a database-backed
+    store (``PostgresAuditStore``) so decisions are recorded before they execute."""
     builder = StateGraph(IncidentState)
 
     builder.add_node("planner", planner_node)
     builder.add_node("investigate", _investigate_dispatch)
     builder.add_node("synthesizer", synthesizer_node)
-    builder.add_node("remediate", human_approval_and_remediate_node)
+    builder.add_node("remediate", make_remediation_node(audit if audit is not None else LogAuditStore()))
 
     builder.add_edge(START, "planner")
     builder.add_conditional_edges("planner", fan_out_investigations, ["investigate"])

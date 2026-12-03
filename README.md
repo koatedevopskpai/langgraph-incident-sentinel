@@ -117,9 +117,28 @@ uv run python scripts/generate_token.py alice.oncall approver   # token shown on
 export SENTINEL_IDENTITIES='[{"actor_id":"alice.oncall","roles":["approver"],"token_sha256":"<digest>"}]'
 ```
 
-The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body, and each decision is written to the `sentinel.audit` log. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
+The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
 
-Limits: tokens are static bearer secrets with no expiry or rotation, any approver can decide any incident, the audit log is an application log rather than a tamper-evident store, and the webhooks do not verify Slack or PagerDuty's own request signatures. Put the service behind TLS and treat a token like a password.
+#### Audit table
+
+The record of who did what is the PostgreSQL table `audit_events` (created on startup in the same database as the checkpoints; `src/audit.py`):
+
+| Column | Meaning |
+| --- | --- |
+| `id`, `occurred_at` | Monotonic id and database timestamp |
+| `event_type` | `incident_opened` or `decision_recorded` |
+| `incident_id`, `actor_id` | The incident and the verified actor |
+| `outcome` | `approved`, `rejected`, `overridden`, `blocked` (decisions only) |
+| `command` | The command approved, overridden or blocked, capped at 300 characters |
+
+- **Write-ahead, fail closed.** A decision is written *before* its command runs. If the audit write fails the command does not run, the incident stays paused, the webhook returns `503`, and the same decision can be retried. Opening an incident is audited the same way.
+- **Append-only.** Triggers reject `UPDATE`, `DELETE` and `TRUNCATE`, and `CHECK` constraints reject invalid rows even if the application were bypassed.
+- **No detail leaks.** Callers get a generic `503`; driver errors are logged by type only.
+- Incident ids must be 1-200 printable characters (control characters are rejected with `422`).
+
+Query an incident's history with `SELECT * FROM audit_events WHERE incident_id = '...' ORDER BY id;`.
+
+Limits: the triggers do not stop the table owner or a superuser, who can drop them. Run the service as a role with only `INSERT` and `SELECT` on `audit_events` (and create the table with a separate owner role) to make that protection real. The table is append-only but not hash-chained, so it is not tamper-evident against a privileged user. Failed authentication attempts are logged, not stored. Tokens are static bearer secrets with no expiry or rotation, any approver can decide any incident, and the webhooks do not verify Slack or PagerDuty's own request signatures. Put the service behind TLS and treat a token like a password.
 
 > **Windows note:** psycopg's async driver cannot use Windows' default `ProactorEventLoop`. The CLI scripts select a `SelectorEventLoop` automatically, and `uvicorn --reload` does the same. Running `uvicorn src.api:app` **without** `--reload` on Windows will fail on the first checkpoint read—use `--reload` locally, or run the server on Linux/Docker.
 
@@ -132,6 +151,14 @@ The test suites in `tests/` swap `AsyncPostgresSaver` for LangGraph's in-memory 
 
 ```bash
 uv run pytest -v
+```
+
+The audit-table tests that need a real database are skipped unless `SENTINEL_TEST_DATABASE_URL` points at a **disposable** PostgreSQL (the table is append-only, so tests cannot clean up after themselves). CI provides one:
+
+```bash
+docker run -d --rm --name audit-test -e POSTGRES_PASSWORD=throwaway -e POSTGRES_DB=audit_test -p 127.0.0.1:55432:5432 postgres:16-alpine
+SENTINEL_TEST_DATABASE_URL=postgresql://postgres:throwaway@127.0.0.1:55432/audit_test uv run pytest -v
+docker stop audit-test
 ```
 
 ### Continuous Integration
@@ -159,6 +186,7 @@ langgraph-incident-sentinel/
 │   ├── __init__.py
 │   ├── config.py               # Lazy LLM factory & .env loading (import-safe, no credentials)
 │   ├── state.py                # TypedDict state schema & head+tail bounded reducer
+│   ├── audit.py                # Append-only audit_events table: write-ahead, fail-closed stores
 │   ├── auth.py                 # Bearer-token identities, roles (alerts/approver), fail-closed deps
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
 │   ├── tools.py                # Async mock K8s, Git, and metrics observability tools
@@ -175,6 +203,9 @@ langgraph-incident-sentinel/
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes
     ├── test_auth.py            # Identity loading, bearer parsing, config validation
     ├── test_api_auth.py        # Webhook 401/403/503, role separation, approver recording
+    ├── test_audit.py           # Audit event validation, in-memory and log stores
+    ├── test_api_audit.py       # Write-ahead, fail-closed and retry behaviour through the webhooks
+    ├── test_audit_postgres.py  # Real-PostgreSQL table tests (need SENTINEL_TEST_DATABASE_URL)
     ├── auth_support.py         # Synthetic test-only tokens and identity provider
     └── test_api.py             # Async HTTP lifecycle tests for alert & approval webhooks
 ```
