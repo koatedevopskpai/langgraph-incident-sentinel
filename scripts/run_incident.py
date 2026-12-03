@@ -1,5 +1,6 @@
 import asyncio
 import getpass
+import re
 import sys
 from dotenv import load_dotenv
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -7,8 +8,15 @@ from langgraph.types import Command
 
 load_dotenv()
 
+from src.audit import INCIDENT_OPENED, AuditEvent, PostgresAuditStore
 from src.config import get_database_url
 from src.graph import build_graph
+
+
+def _operator() -> str:
+    """The local OS user as an audit actor id (e.g. ``cli.alice``), sanitised to fit."""
+    user = re.sub(r"[^A-Za-z0-9._@-]", "_", getpass.getuser())[:60] or "unknown"
+    return f"cli.{user}"
 
 
 async def main():
@@ -16,9 +24,13 @@ async def main():
     config = {"configurable": {"thread_id": thread_id}}
     db_uri = get_database_url()
 
-    async with AsyncPostgresSaver.from_conn_string(db_uri) as checkpointer:
+    async with (
+        AsyncPostgresSaver.from_conn_string(db_uri) as checkpointer,
+        PostgresAuditStore(db_uri) as audit,
+    ):
         await checkpointer.setup()
-        graph = build_graph(checkpointer)
+        await audit.setup()
+        graph = build_graph(checkpointer, audit)
 
         print("--- MERMAID GRAPH ---")
         print(graph.get_graph().draw_mermaid())
@@ -28,12 +40,14 @@ async def main():
 
         if not existing_state.values:
             print(f"[{thread_id}] Starting new async incident investigation...")
+            await audit.record(AuditEvent(INCIDENT_OPENED, thread_id, _operator()))
             initial_input = {
                 "incident_id": thread_id,
                 "alert_summary": "PagerDuty: High 502 error rate on checkout-api",
                 "findings": [],
                 "iteration": 0,
                 "guardrail_error": "",
+                "requested_by": _operator(),
             }
             async for event in graph.astream(
                 initial_input, config, stream_mode="updates"
@@ -52,7 +66,7 @@ async def main():
             decision = input("\nEnter 'yes', 'no', or a custom CLI command: ").strip()
             # Local terminal use: record the operating-system user as the approver so the
             # decision is attributed rather than left "unrecorded".
-            resume = {"decision": decision, "approver": f"cli.{getpass.getuser()}"}
+            resume = {"decision": decision, "approver": _operator()}
             async for event in graph.astream(
                 Command(resume=resume), config, stream_mode="updates"
             ):
