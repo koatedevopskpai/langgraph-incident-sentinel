@@ -8,10 +8,18 @@ started the incident has exited.
 from contextlib import asynccontextmanager
 from typing import AsyncIterator, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+from src.auth import (
+    ALERTS,
+    APPROVER,
+    IdentityProvider,
+    Principal,
+    identity_from_env,
+    require_role,
+)
 from src.config import get_database_url
 from src.graph import build_graph
 
@@ -55,6 +63,9 @@ def _summarize(snapshot) -> dict:
             "confidence_score": values.get("confidence_score"),
             "proposed_command": values.get("proposed_command"),
             "remediation_result": values.get("remediation_result"),
+            "requested_by": values.get("requested_by"),
+            "approved_by": values.get("approved_by"),
+            "approval_outcome": values.get("approval_outcome"),
         },
     }
 
@@ -65,13 +76,16 @@ async def _drain(graph, payload, config: dict) -> None:
         pass
 
 
-def create_app(checkpointer=None) -> FastAPI:
+def create_app(checkpointer=None, identity: IdentityProvider | None = None) -> FastAPI:
     """
     Build the app.
 
     Passing a checkpointer (e.g. ``MemorySaver()``) wires the graph immediately, which
     keeps tests offline. Omitting it defers to a shared AsyncPostgresSaver pool opened
     during application lifespan.
+
+    ``identity`` defaults to the identities in ``SENTINEL_IDENTITIES``. With none
+    configured the webhooks fail closed (503); ``/healthz`` stays open.
     """
 
     @asynccontextmanager
@@ -90,6 +104,7 @@ def create_app(checkpointer=None) -> FastAPI:
             yield
 
     app = FastAPI(title="On-Call Sentinel", version="0.1.0", lifespan=lifespan)
+    app.state.identity = identity if identity is not None else identity_from_env()
 
     if checkpointer is not None:
         app.state.graph = build_graph(checkpointer)
@@ -99,7 +114,10 @@ def create_app(checkpointer=None) -> FastAPI:
         return {"status": "ok"}
 
     @app.post("/webhooks/alert", status_code=202)
-    async def receive_alert(request: AlertRequest) -> dict:
+    async def receive_alert(
+        request: AlertRequest,
+        principal: Principal = Depends(require_role(ALERTS)),
+    ) -> dict:
         graph = app.state.graph
         config = _thread_config(request.incident_id)
 
@@ -116,6 +134,7 @@ def create_app(checkpointer=None) -> FastAPI:
                 "findings": [],
                 "iteration": 0,
                 "guardrail_error": "",
+                "requested_by": principal.actor_id,
             },
             config,
         )
@@ -123,7 +142,10 @@ def create_app(checkpointer=None) -> FastAPI:
         return {"thread_id": request.incident_id, **_summarize(snapshot)}
 
     @app.post("/webhooks/approve", status_code=202)
-    async def receive_approval(request: ApprovalRequest) -> dict:
+    async def receive_approval(
+        request: ApprovalRequest,
+        principal: Principal = Depends(require_role(APPROVER)),
+    ) -> dict:
         graph = app.state.graph
         config = _thread_config(request.thread_id)
 
@@ -139,7 +161,9 @@ def create_app(checkpointer=None) -> FastAPI:
                 detail=f"Incident {request.thread_id} is not awaiting approval.",
             )
 
-        await _drain(graph, Command(resume=request.decision), config)
+        # The approver is the authenticated principal, never a request field.
+        resume = {"decision": request.decision, "approver": principal.actor_id}
+        await _drain(graph, Command(resume=resume), config)
         resumed = await graph.aget_state(config)
         return {"thread_id": request.thread_id, **_summarize(resumed)}
 

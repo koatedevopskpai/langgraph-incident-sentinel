@@ -1,4 +1,5 @@
 import asyncio
+import getpass
 import sys
 from dotenv import load_dotenv
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -49,8 +50,11 @@ async def main():
                 print(f"  {k}: {v}")
 
             decision = input("\nEnter 'yes', 'no', or a custom CLI command: ").strip()
+            # Local terminal use: record the operating-system user as the approver so the
+            # decision is attributed rather than left "unrecorded".
+            resume = {"decision": decision, "approver": f"cli.{getpass.getuser()}"}
             async for event in graph.astream(
-                Command(resume=decision), config, stream_mode="updates"
+                Command(resume=resume), config, stream_mode="updates"
             ):
                 print("Update:", event)
 

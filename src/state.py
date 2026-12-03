@@ -51,3 +51,9 @@ class IncidentState(TypedDict):
     proposed_command: str
     guardrail_error: str
     remediation_result: str
+    # Who opened the incident and who decided, taken from verified credentials (or the
+    # CLI operator's OS user), never from request content.
+    requested_by: str
+    approved_by: str
+    # One of: approved, rejected, overridden, blocked.
+    approval_outcome: str
