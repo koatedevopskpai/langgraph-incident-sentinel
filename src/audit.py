@@ -29,7 +29,7 @@ from typing import Any, Protocol
 INCIDENT_OPENED = "incident_opened"
 DECISION_RECORDED = "decision_recorded"
 EVENT_TYPES = frozenset({INCIDENT_OPENED, DECISION_RECORDED})
-OUTCOMES = frozenset({"approved", "rejected", "overridden", "blocked"})
+OUTCOMES = frozenset({"approved", "rejected", "overridden", "blocked", "expired"})
 
 MAX_COMMAND_LENGTH = 300
 MAX_INCIDENT_ID_LENGTH = 200
@@ -136,7 +136,7 @@ CREATE TABLE IF NOT EXISTS audit_events (
     incident_id TEXT NOT NULL CHECK (char_length(incident_id) BETWEEN 1 AND 200),
     actor_id    TEXT NOT NULL CHECK (char_length(actor_id) BETWEEN 1 AND 64),
     outcome     TEXT
-        CHECK (outcome IN ('approved', 'rejected', 'overridden', 'blocked')),
+        CHECK (outcome IN ('approved', 'rejected', 'overridden', 'blocked', 'expired')),
     command     TEXT CHECK (char_length(command) <= 300),
     CONSTRAINT audit_events_outcome_matches_type CHECK (
         (event_type = 'decision_recorded' AND outcome IS NOT NULL)
@@ -161,6 +161,26 @@ DROP TRIGGER IF EXISTS audit_events_no_truncate ON audit_events;
 CREATE TRIGGER audit_events_no_truncate
     BEFORE TRUNCATE ON audit_events
     FOR EACH STATEMENT EXECUTE FUNCTION audit_events_append_only();
+"""
+
+# Tables created before the ``expired`` outcome existed carry the older CHECK. Widen it in
+# place (only when needed, so a current table is left alone). Existing rows stay valid.
+_MIGRATE_OUTCOMES = """
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'audit_events'::regclass
+          AND conname = 'audit_events_outcome_check'
+          AND pg_get_constraintdef(oid) LIKE '%expired%'
+    ) THEN
+        ALTER TABLE audit_events DROP CONSTRAINT IF EXISTS audit_events_outcome_check;
+        ALTER TABLE audit_events ADD CONSTRAINT audit_events_outcome_check CHECK (
+            outcome IN ('approved', 'rejected', 'overridden', 'blocked', 'expired')
+        );
+    END IF;
+END
+$$;
 """
 
 # Serialises concurrent ``setup()`` calls from several pods starting together.
@@ -217,6 +237,7 @@ class PostgresAuditStore:
                 async with conn.transaction():
                     await conn.execute("SELECT pg_advisory_xact_lock(%s)", (_SETUP_LOCK_KEY,))
                     await conn.execute(_SCHEMA)
+                    await conn.execute(_MIGRATE_OUTCOMES)
         except Exception as exc:
             self._failed("setup", exc)
 

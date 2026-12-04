@@ -121,7 +121,7 @@ uv run python scripts/generate_token.py alice.oncall approver   # token shown on
 export SENTINEL_IDENTITIES='[{"actor_id":"alice.oncall","roles":["approver"],"token_sha256":"<digest>"}]'
 ```
 
-The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body. `approval_outcome` is one of `approved`, `rejected`, `overridden` or `blocked`. The CLI runner records the local OS user as `cli.<user>`.
+The service never stores or logs a token. Who opened and who decided are recorded in the incident state (`requested_by`, `approved_by`, `approval_outcome`) from the verified credential, never from the request body. `approval_outcome` is one of `approved`, `rejected`, `overridden`, `blocked` or `expired`. The CLI runner records the local OS user as `cli.<user>`.
 
 #### Separation of duties
 
@@ -133,6 +133,16 @@ Whoever can open an incident must not be able to decide it. This is enforced in 
 The incident-level rule compares the *recorded* opener with the approver, so it applies to incidents that have a recorded `requested_by` (the webhook and the CLI runner always set it). The CLI runner opens incidents as the simulated alert source `cli.simulated-alert`, because its alert text is hard-coded, and records the local OS user as the approver.
 
 Refused attempts are logged to `sentinel.audit` but not written to the audit table (the table's schema has no event type for them).
+
+#### Approval expiry
+
+A remediation proposal describes the cluster *when it was made*, so it can only be approved for a limited time. When an incident reaches the approval step, a deadline is saved with it (`approval_expires_at`, shown to callers as an ISO timestamp and in the interrupt payload as `expires_at`). It is set once and is never moved by later attempts.
+
+- **Window.** `SENTINEL_APPROVAL_TTL_SECONDS`, default `3600` (one hour), allowed range 60 to 86400. A bad value stops the service at startup; it is never echoed.
+- **Late decisions are refused.** A decision received at or after the deadline, whatever it says (`yes`, `no` or an override command), is recorded in the audit table as outcome `expired` (write-ahead, with the actor who tried), nothing is executed, the incident ends, and the webhook answers `409` with code `approval_expired`. A second approver cannot revive it: further attempts get `incident_not_awaiting_approval`. Open a new incident for the same alert instead.
+- **Enforced at the action boundary.** The check is in the remediation node, so it covers the CLI runner as well as the webhook. Separation of duties is checked first, so the opener gets `separation_of_duties` rather than closing the incident.
+- **Not a timer.** Nothing happens at the deadline by itself: an incident nobody answers stays paused until someone tries, and there is no endpoint that lists stale incidents. A sweeper that closes or escalates unanswered incidents is a separate piece of work.
+- **Upgrading.** The audit table's `outcome` check is widened in place on startup if the table predates `expired`. Incidents that were already paused before this version have no deadline on record; they are allowed through with a warning rather than stranded mid-incident.
 
 #### Error responses
 
@@ -147,6 +157,7 @@ Every error body is `{"detail": ..., "code": ...}`. `detail` is human-readable a
 | `audit_unavailable` | 503 | The audit table could not be written; nothing was changed | Yes, the same request is safe to retry |
 | `incident_not_found` | 404 | No incident with that id | No |
 | `incident_not_awaiting_approval` | 409 | The incident is not paused for a decision (for example already decided) | No |
+| `approval_expired` | 409 | The approval window had closed; the decision was refused, nothing ran and the incident is now closed | No, a new alert is needed |
 | `validation_error` | 422 | The body failed validation; `detail` is a list of field errors | No, fix the request |
 
 The two `503`s are deliberately different: `auth_not_configured` is a deployment problem, while `audit_unavailable` is transient. The OpenAPI schema (`/docs` in development) documents these responses on both webhooks.
@@ -160,7 +171,7 @@ The record of who did what is the PostgreSQL table `audit_events` (created on st
 | `id`, `occurred_at` | Monotonic id and database timestamp |
 | `event_type` | `incident_opened` or `decision_recorded` |
 | `incident_id`, `actor_id` | The incident and the verified actor |
-| `outcome` | `approved`, `rejected`, `overridden`, `blocked` (decisions only) |
+| `outcome` | `approved`, `rejected`, `overridden`, `blocked`, `expired` (decisions only) |
 | `command` | The command approved, overridden or blocked, capped at 300 characters |
 
 - **Write-ahead, fail closed.** A decision is written *before* its command runs. If the audit write fails the command does not run, the incident stays paused, the webhook returns `503`, and the same decision can be retried. Opening an incident is audited the same way.
@@ -221,6 +232,7 @@ langgraph-incident-sentinel/
 │   ├── audit.py                # Append-only audit_events table: write-ahead, fail-closed stores
 │   ├── auth.py                 # Bearer-token identities, role -> permission table, fail-closed deps
 │   ├── duties.py               # Incident-level separation of duties (opener cannot decide)
+│   ├── expiry.py               # Approval window: TTL config, clock, deadline check
 │   ├── errors.py               # Stable machine-readable error codes and the error response model
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
 │   ├── tools.py                # Async mock K8s, Git, and metrics observability tools
@@ -233,6 +245,7 @@ langgraph-incident-sentinel/
 │   └── time_travel.py          # Async state history inspection, rewinding & state forking
 └── tests/
     ├── __init__.py
+    ├── test_approval_expiry.py # Approval window, late-decision refusal and audit
     ├── test_graph_routing.py   # Offline async pytest suite for routing, reducers & guardrails
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes
     ├── test_auth.py            # Identity loading, bearer parsing, config validation

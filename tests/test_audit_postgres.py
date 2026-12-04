@@ -184,3 +184,52 @@ def test_an_unreachable_database_raises_a_generic_audit_error_without_leaking_th
     error = run(body())
     assert secret not in str(error)
     assert "127.0.0.1" not in str(error)
+
+
+@needs_database
+def test_a_table_created_before_the_expired_outcome_is_upgraded_in_place():
+    """Deployments that already have the table must accept ``expired`` after upgrading,
+    keep their rows, and stay append-only. Uses its own schema so the shared table is
+    untouched."""
+    from src.audit import _SCHEMA
+
+    schema = f"mig_{uuid.uuid4().hex[:10]}"
+    old_schema = _SCHEMA.replace(", 'expired'", "")
+    assert old_schema != _SCHEMA and "expired" not in old_schema
+
+    async def body():
+        async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as conn:
+            await conn.execute(f"CREATE SCHEMA {schema}")
+            await conn.execute(f"SET search_path TO {schema}")
+            await conn.execute(old_schema)
+            await conn.execute(
+                "INSERT INTO audit_events (event_type, incident_id, actor_id, outcome) "
+                "VALUES ('decision_recorded', 'old-row', 'alice', 'approved')"
+            )
+            with pytest.raises(psycopg.errors.CheckViolation):
+                await conn.execute(
+                    "INSERT INTO audit_events (event_type, incident_id, actor_id, outcome) "
+                    "VALUES ('decision_recorded', 'old-1', 'alice', 'expired')"
+                )
+
+        scoped = DSN + ("&" if "?" in DSN else "?") + f"options=-csearch_path%3D{schema}"
+        async with PostgresAuditStore(scoped) as store:
+            await store.setup()
+            await store.setup()  # idempotent once upgraded
+            await store.record(AuditEvent(DECISION_RECORDED, "new-1", "alice", outcome="expired"))
+            rows = await store.list_events("new-1")
+            assert [r["outcome"] for r in rows] == ["expired"]
+            assert [r["outcome"] for r in await store.list_events("old-row")] == ["approved"]
+
+        async with await psycopg.AsyncConnection.connect(DSN, autocommit=True) as conn:
+            await conn.execute(f"SET search_path TO {schema}")
+            with pytest.raises(psycopg.errors.RaiseException):
+                await conn.execute("UPDATE audit_events SET outcome = 'approved'")
+            with pytest.raises(psycopg.errors.CheckViolation):
+                await conn.execute(
+                    "INSERT INTO audit_events (event_type, incident_id, actor_id, outcome) "
+                    "VALUES ('decision_recorded', 'x', 'alice', 'bogus')"
+                )
+            await conn.execute(f"DROP SCHEMA {schema} CASCADE")
+
+    run(body())

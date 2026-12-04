@@ -32,6 +32,7 @@ from src.audit import (
 from src.config import get_database_url
 from src.duties import SeparationOfDutiesError, ensure_distinct_actors
 from src.errors import (
+    APPROVAL_EXPIRED,
     AUDIT_UNAVAILABLE,
     INCIDENT_NOT_AWAITING_APPROVAL,
     INCIDENT_NOT_FOUND,
@@ -40,6 +41,7 @@ from src.errors import (
     error_responses,
     install_error_handlers,
 )
+from src.expiry import Clock, iso, system_clock, ttl_from_env, validate_ttl
 from src.graph import build_graph
 
 
@@ -90,6 +92,9 @@ def _summarize(snapshot) -> dict:
             "requested_by": values.get("requested_by"),
             "approved_by": values.get("approved_by"),
             "approval_outcome": values.get("approval_outcome"),
+            "approval_expires_at": (
+                iso(values["approval_expires_at"]) if values.get("approval_expires_at") else None
+            ),
         },
     }
 
@@ -104,6 +109,8 @@ def create_app(
     checkpointer=None,
     identity: IdentityProvider | None = None,
     audit: AuditStore | None = None,
+    approval_ttl: int | None = None,
+    clock: Clock = system_clock,
 ) -> FastAPI:
     """
     Build the app.
@@ -118,14 +125,18 @@ def create_app(
     ``audit`` is the audit store. With an injected checkpointer it defaults to an
     in-memory store; otherwise the app creates the PostgreSQL ``audit_events`` table in
     the same database as the checkpoints and uses it.
+
+    ``approval_ttl`` is the approval window in seconds (default: ``SENTINEL_APPROVAL_TTL_SECONDS``,
+    else one hour). A decision after it is refused with 409 ``approval_expired``.
     """
+    ttl = ttl_from_env() if approval_ttl is None else validate_ttl(approval_ttl)
     injected_audit = audit if audit is not None else InMemoryAuditStore()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if checkpointer is not None:
             app.state.audit = injected_audit
-            app.state.graph = build_graph(checkpointer, injected_audit)
+            app.state.graph = build_graph(checkpointer, injected_audit, approval_ttl=ttl, clock=clock)
             yield
             return
 
@@ -138,14 +149,14 @@ def create_app(
             await saver.setup()
             if audit is not None:
                 app.state.audit = audit
-                app.state.graph = build_graph(saver, audit)
+                app.state.graph = build_graph(saver, audit, approval_ttl=ttl, clock=clock)
                 yield
                 return
 
             async with PostgresAuditStore(get_database_url()) as store:
                 await store.setup()
                 app.state.audit = store
-                app.state.graph = build_graph(saver, store)
+                app.state.graph = build_graph(saver, store, approval_ttl=ttl, clock=clock)
                 yield
 
     app = FastAPI(title="On-Call Sentinel", version="0.1.0", lifespan=lifespan)
@@ -154,7 +165,7 @@ def create_app(
 
     if checkpointer is not None:
         app.state.audit = injected_audit
-        app.state.graph = build_graph(checkpointer, injected_audit)
+        app.state.graph = build_graph(checkpointer, injected_audit, approval_ttl=ttl, clock=clock)
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -244,6 +255,14 @@ def create_app(
                 503, AUDIT_UNAVAILABLE, "Audit store unavailable; the decision was not applied."
             ) from None
         resumed = await graph.aget_state(config)
+        if resumed.values.get("approval_outcome") == "expired":
+            # Nothing ran; the refusal is audited and the incident is closed.
+            raise ApiError(
+                409,
+                APPROVAL_EXPIRED,
+                f"The approval window for incident {request.thread_id} had closed; "
+                "the decision was not applied.",
+            )
         return {"thread_id": request.thread_id, **_summarize(resumed)}
 
     return app

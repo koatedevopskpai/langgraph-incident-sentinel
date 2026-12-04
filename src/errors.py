@@ -20,6 +20,8 @@ code                            status  meaning
                                         changed and the request can be retried
 ``incident_not_found``          404     no incident with that id
 ``incident_not_awaiting_approval``  409  the incident is not paused for a decision
+``approval_expired``            409     the approval window had closed; the decision was
+                                        refused, nothing ran and the incident is closed
 ``validation_error``            422     the request body failed validation
 ==============================  ======  =================================================
 
@@ -43,6 +45,7 @@ AUTH_NOT_CONFIGURED = "auth_not_configured"
 AUDIT_UNAVAILABLE = "audit_unavailable"
 INCIDENT_NOT_FOUND = "incident_not_found"
 INCIDENT_NOT_AWAITING_APPROVAL = "incident_not_awaiting_approval"
+APPROVAL_EXPIRED = "approval_expired"
 VALIDATION_ERROR = "validation_error"
 
 
@@ -94,7 +97,8 @@ def error_responses(*statuses: int) -> dict[int | str, dict[str, Any]]:
         403: "Valid credential without the required permission (forbidden), or the actor "
         "who opened the incident tried to decide it (separation_of_duties).",
         404: "No incident with that id (incident_not_found).",
-        409: "The incident is not awaiting approval (incident_not_awaiting_approval).",
+        409: "The incident is not awaiting approval (incident_not_awaiting_approval), or "
+        "its approval window had closed (approval_expired).",
         422: "The request body failed validation (validation_error).",
         503: "Authentication is not configured (auth_not_configured) or the audit "
         "store is unavailable (audit_unavailable).",
