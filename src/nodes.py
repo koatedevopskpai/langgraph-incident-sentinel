@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from src.audit import DECISION_RECORDED, AuditEvent, AuditStore, LogAuditStore
 from src.config import get_llm
 from src.duties import SeparationOfDutiesError, ensure_distinct_actors
+from src.expiry import DEFAULT_TTL_SECONDS, Clock, iso, is_expired, system_clock
 from src.guardrails import validate_command_safety
 from src.state import IncidentState, InvestigationTask
 from src.tools import (
@@ -88,12 +89,29 @@ async def synthesizer_node(state: IncidentState) -> dict:
     }
 
 
-def make_remediation_node(audit: AuditStore):
+def make_open_approval_node(ttl_seconds: int = DEFAULT_TTL_SECONDS, clock: Clock = system_clock):
+    """Build the node that starts the approval window.
+
+    It is a node of its own, ahead of the one that pauses, so the deadline is saved in the
+    checkpoint once and is not recomputed every time the pausing node re-runs on resume.
+    """
+
+    async def open_approval_node(state: IncidentState) -> dict:
+        return {"approval_expires_at": clock() + ttl_seconds}
+
+    return open_approval_node
+
+
+def make_remediation_node(audit: AuditStore, clock: Clock = system_clock):
     """Build the approval-and-remediate node around an audit store.
 
     The decision is written to ``audit`` *before* anything is executed. If that write
     raises ``AuditError`` the node stops with nothing run, the checkpoint stays paused at
     this node, and the same decision can be retried.
+
+    A decision that arrives after ``approval_expires_at`` is refused: it is recorded as
+    ``expired`` (write-ahead, like any decision), nothing is executed and the incident
+    ends. ``clock`` is read when the decision arrives.
     """
 
     async def human_approval_and_remediate_node(state: IncidentState) -> dict:
@@ -103,6 +121,9 @@ def make_remediation_node(audit: AuditStore):
             "root_cause": state["hypothesis"],
             "confidence": state["confidence_score"],
             "proposed_command": state["proposed_command"],
+            "expires_at": (
+                iso(state["approval_expires_at"]) if state.get("approval_expires_at") else None
+            ),
             "instructions": "Approve ('yes'), reject ('no'), or provide an override CLI command.",
         }
 
@@ -132,6 +153,13 @@ def make_remediation_node(audit: AuditStore):
                 }
         lowered = decision.lower()
 
+        expires_at = state.get("approval_expires_at")
+        if expires_at is None:
+            duties_log.warning(
+                "approval_without_deadline incident=%r: paused before expiry existed",
+                state.get("incident_id"),
+            )
+
         async def record(outcome: str, command: str | None) -> None:
             await audit.record(
                 AuditEvent(
@@ -142,6 +170,16 @@ def make_remediation_node(audit: AuditStore):
                     command=command,
                 )
             )
+
+        if is_expired(expires_at, clock()):
+            # Refused whatever was decided, including "no": the incident is closed as
+            # expired so it cannot be resurrected, and who tried, and when, is on record.
+            await record("expired", None)
+            return {
+                "remediation_result": "EXPIRED: the approval window closed; nothing was run.",
+                "approved_by": approver,
+                "approval_outcome": "expired",
+            }
 
         if lowered == "no":
             await record("rejected", None)

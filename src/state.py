@@ -55,5 +55,7 @@ class IncidentState(TypedDict):
     # CLI operator's OS user), never from request content.
     requested_by: str
     approved_by: str
-    # One of: approved, rejected, overridden, blocked.
+    # One of: approved, rejected, overridden, blocked, expired.
     approval_outcome: str
+    # Epoch seconds after which a decision is refused (see src/expiry.py).
+    approval_expires_at: float
