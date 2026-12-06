@@ -5,6 +5,8 @@ from urllib.parse import quote
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 
+from src.resilience import timeout_from_env
+
 load_dotenv()
 
 
@@ -45,4 +47,8 @@ def get_llm() -> ChatOpenAI:
     Deferring construction keeps module imports free of credential side effects, so the
     graph can be imported (and mocked) offline without OPENAI_API_KEY being present.
     """
-    return ChatOpenAI(model="gpt-4o-mini", temperature=0)
+    # Timeouts and retries are owned by src/resilience.py, so the client's own retries are
+    # off: otherwise each of our attempts could silently multiply into several.
+    return ChatOpenAI(
+        model="gpt-4o-mini", temperature=0, timeout=timeout_from_env(), max_retries=0
+    )

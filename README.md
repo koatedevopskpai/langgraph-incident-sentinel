@@ -134,6 +134,17 @@ The incident-level rule compares the *recorded* opener with the approver, so it 
 
 Refused attempts are logged to `sentinel.audit` but not written to the audit table (the table's schema has no event type for them).
 
+#### Model timeouts, retries and stop states
+
+The synthesizer is the only step that calls an external model (`src/resilience.py`). Each call has:
+
+- **A per-attempt timeout**, `SENTINEL_LLM_TIMEOUT_SECONDS` (default 20, range 1-120), so a hung call cannot stall the webhook.
+- **A bounded number of attempts**, `SENTINEL_LLM_MAX_ATTEMPTS` (default 3, range 1-5), with exponential backoff (1s, 2s, 4s, capped at 8s) and full jitter. Only failures that can plausibly succeed are retried: timeouts, connection errors, HTTP 408, 429 and 5xx. A bad key or an invalid request (400, 401, 403, ...) is not retried. The OpenAI client's own retries are switched off so attempts do not multiply. Worst case with defaults is about a minute.
+- **An explicit stop state.** If the model cannot be used the node does not crash: it sets `stop_reason` (`llm_unavailable` after retries are exhausted, `llm_error` for a failure retrying cannot fix) and the graph routes to an `escalate` node. Nothing is proposed, so nothing can be approved: the webhook reports `status: "stopped"` with `state.stop_reason` and `remediation_result` starting `ESCALATED`, a later `/webhooks/approve` gets `409 incident_not_awaiting_approval`, and a human has to investigate. Re-sending the alert does not restart it (alerts are idempotent); open a new incident id once the model is back.
+- **No leaks.** Provider messages (which can contain request details) are never stored or logged; only the exception type and HTTP status are, to `sentinel.audit`. Bad limit values stop the service at startup and are never echoed.
+
+Limits: a stopped incident is logged but not written to the audit table (it has no event type for it), the retry loop covers the model call only, not the investigation tools, and there is no circuit breaker across incidents.
+
 #### Approval expiry
 
 A remediation proposal describes the cluster *when it was made*, so it can only be approved for a limited time. When an incident reaches the approval step, a deadline is saved with it (`approval_expires_at`, shown to callers as an ISO timestamp and in the interrupt payload as `expires_at`). It is set once and is never moved by later attempts.
@@ -232,6 +243,7 @@ langgraph-incident-sentinel/
 │   ├── audit.py                # Append-only audit_events table: write-ahead, fail-closed stores
 │   ├── auth.py                 # Bearer-token identities, role -> permission table, fail-closed deps
 │   ├── duties.py               # Incident-level separation of duties (opener cannot decide)
+│   ├── resilience.py           # LLM timeout, bounded retries, stable stop reasons
 │   ├── expiry.py               # Approval window: TTL config, clock, deadline check
 │   ├── errors.py               # Stable machine-readable error codes and the error response model
 │   ├── guardrails.py           # Deterministic CLI command allowlist grammar & denylist policy
@@ -245,6 +257,7 @@ langgraph-incident-sentinel/
 │   └── time_travel.py          # Async state history inspection, rewinding & state forking
 └── tests/
     ├── __init__.py
+    ├── test_llm_resilience.py  # Timeouts, retry classification, stop states
     ├── test_approval_expiry.py # Approval window, late-decision refusal and audit
     ├── test_graph_routing.py   # Offline async pytest suite for routing, reducers & guardrails
     ├── test_guardrails.py      # Adversarial grammar tests: chaining, substitution, scope escapes

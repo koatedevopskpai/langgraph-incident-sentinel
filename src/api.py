@@ -80,7 +80,9 @@ def _summarize(snapshot) -> dict:
     values = snapshot.values
     pending = _pending_interrupt(snapshot)
     return {
-        "status": "paused" if pending else "completed",
+        "status": (
+            "paused" if pending else "stopped" if values.get("stop_reason") else "completed"
+        ),
         "next": list(snapshot.next),
         "interrupt": pending,
         "state": {
@@ -92,6 +94,7 @@ def _summarize(snapshot) -> dict:
             "requested_by": values.get("requested_by"),
             "approved_by": values.get("approved_by"),
             "approval_outcome": values.get("approval_outcome"),
+            "stop_reason": values.get("stop_reason"),
             "approval_expires_at": (
                 iso(values["approval_expires_at"]) if values.get("approval_expires_at") else None
             ),

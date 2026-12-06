@@ -8,6 +8,12 @@ from src.config import get_llm
 from src.duties import SeparationOfDutiesError, ensure_distinct_actors
 from src.expiry import DEFAULT_TTL_SECONDS, Clock, iso, is_expired, system_clock
 from src.guardrails import validate_command_safety
+from src.resilience import (
+    DEFAULT_MAX_ATTEMPTS,
+    DEFAULT_TIMEOUT_SECONDS,
+    LlmStopped,
+    call_with_retries,
+)
 from src.state import IncidentState, InvestigationTask
 from src.tools import (
     execute_remediation_cli,
@@ -56,7 +62,38 @@ async def investigator_worker(task: InvestigationTask, state: IncidentState) -> 
     return {"findings": [f"(Iter {iteration}) {result}"]}
 
 
+def make_synthesizer_node(
+    timeout: float = DEFAULT_TIMEOUT_SECONDS, max_attempts: int = DEFAULT_MAX_ATTEMPTS
+):
+    """Build the synthesizer with a per-attempt timeout and a bounded number of attempts.
+
+    If the model cannot be used the node does not raise: it sets ``stop_reason`` and the
+    graph routes to ``escalate``, so the incident ends in an explicit state.
+    """
+
+    async def node(state: IncidentState) -> dict:
+        return await _synthesize(state, timeout, max_attempts)
+
+    return node
+
+
 async def synthesizer_node(state: IncidentState) -> dict:
+    """The synthesizer with default limits."""
+    return await _synthesize(state, DEFAULT_TIMEOUT_SECONDS, DEFAULT_MAX_ATTEMPTS)
+
+
+async def escalate_node(state: IncidentState) -> dict:
+    """Terminal node for an incident the model could not diagnose. Nothing is proposed,
+    so there is nothing to approve: a human has to investigate."""
+    return {
+        "remediation_result": (
+            f"ESCALATED ({state.get('stop_reason')}): the model could not produce a "
+            "diagnosis; no remediation was proposed or run. Investigate manually."
+        )
+    }
+
+
+async def _synthesize(state: IncidentState, timeout: float, max_attempts: int) -> dict:
     """Evaluates bounded findings asynchronously and produces a confidence-scored diagnosis."""
     structured_llm = get_llm().with_structured_output(DiagnosisOutput)
     findings_text = "\n".join(state["findings"])
@@ -76,7 +113,18 @@ async def synthesizer_node(state: IncidentState) -> dict:
         "Synthesize the root cause. If evidence is merely superficial (e.g., generic 502s "
         "without exact error codes), keep confidence_score below 0.8."
     )
-    diagnosis: DiagnosisOutput = await structured_llm.ainvoke(prompt)
+    try:
+        diagnosis: DiagnosisOutput = await call_with_retries(
+            lambda: structured_llm.ainvoke(prompt), timeout=timeout, max_attempts=max_attempts
+        )
+    except LlmStopped as stopped:
+        duties_log.error(
+            "incident_stopped incident=%r reason=%s attempts=%d",
+            state.get("incident_id"),
+            stopped.reason,
+            stopped.attempts,
+        )
+        return {"stop_reason": stopped.reason}
 
     is_safe, reason = validate_command_safety(diagnosis.proposed_command)
 
