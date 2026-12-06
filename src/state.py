@@ -59,3 +59,6 @@ class IncidentState(TypedDict):
     approval_outcome: str
     # Epoch seconds after which a decision is refused (see src/expiry.py).
     approval_expires_at: float
+    # Set when the model could not be used and the incident was handed to a human without
+    # a proposal: one of "llm_unavailable", "llm_error" (see src/resilience.py).
+    stop_reason: str
